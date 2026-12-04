@@ -242,7 +242,11 @@ async fn inspect_store(v: &Vectors, state: &Path) {
             .len(),
         2
     );
-    assert_eq!(store.snapshots(v.resource()).await.unwrap().len(), 2);
+    assert_eq!(
+        store.snapshots(v.resource()).await.unwrap().len(),
+        1,
+        "only the latest Snapshot of the publisher is kept"
+    );
     drop(store);
 
     let mut bytes = Vec::new();

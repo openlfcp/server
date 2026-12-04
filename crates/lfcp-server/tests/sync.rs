@@ -347,6 +347,177 @@ async fn a_snapshot_first_client_fetches_only_what_follows_the_frontier() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// The state a Snapshot covering the first `contiguous` units holds: the
+/// sequence of each covered unit, one per line.
+fn state_text(contiguous: u64) -> String {
+    (1..=contiguous).map(|n| format!("{n}\n")).collect()
+}
+
+/// The sequence a test unit's plaintext (`unit <n> ...`) carries.
+fn unit_state(plaintext: &[u8]) -> u64 {
+    let text = std::str::from_utf8(plaintext).unwrap();
+    text.split(' ').nth(1).unwrap().parse().unwrap()
+}
+
+/// A unit's plaintext, after verifying it against its actor.
+fn open_unit(bytes: &[u8], actor: &PrincipalKeys, dek: &Dek) -> Vec<u8> {
+    ReceivedDataUnit::parse(bytes)
+        .unwrap()
+        .verify(actor.descriptor())
+        .unwrap()
+        .open(dek)
+        .unwrap()
+}
+
+/// A Snapshot of `publisher` at Snapshot Sequence `sequence`, covering the
+/// publisher's units up to `contiguous`.
+fn snapshot_at(v: &Vectors, publisher: &PrincipalKeys, sequence: u64, contiguous: u64) -> Vec<u8> {
+    let id = *publisher.descriptor().id();
+    Snapshot::seal(
+        SnapshotHeader {
+            resource_id: v.resource(),
+            data_epoch: 0,
+            publisher: id,
+            sequence,
+            control_head: head(v, "C5_route_update"),
+            frontier: Frontier::new(vec![ActorHave {
+                principal: id,
+                contiguous,
+                extra: vec![],
+            }])
+            .unwrap(),
+        },
+        state_text(contiguous).as_bytes(),
+        &Dek::from_bytes([9; 32]),
+        publisher,
+    )
+    .unwrap()
+    .signed_object()
+    .bytes()
+    .to_vec()
+}
+
+async fn put_snapshot(v: &Vectors, client: &mut Client, bytes: &[u8]) {
+    client
+        .request(Body::SnapshotPut {
+            resource_id: v.resource(),
+            snapshot: bytes.to_vec(),
+        })
+        .await;
+    let reply = client.recv().await.body;
+    assert!(matches!(reply, Body::Ack(_)), "{reply:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_the_latest_snapshot_per_publisher_is_kept_and_a_cold_connect_rebuilds_the_state() {
+    // SOP/A§3.5: Snapshots are derived accelerators.
+    let v = Vectors::load();
+    let (server, dir, _, _) = populated(&v, "sync-snapshot-retention").await;
+    let bob = v.principal("bob");
+    let bob_id = *bob.descriptor().id();
+    let owner = v.principal("owner");
+    let mut client = reader(&server, &bob).await;
+    let before = server.store.total_bytes().await.unwrap();
+
+    // The owner's one Snapshot is another publisher's: it stays.
+    let owners = snapshot_at(&v, &owner, 1, 10);
+    // BOB publishes four Snapshots in order; the last is the latest.
+    let bobs: Vec<Vec<u8>> = (1..=4).map(|n| snapshot_at(&v, &bob, n, n * 100)).collect();
+    // Stored directly: ingest authority is not what is under test.
+    server.store.put_snapshot(owners.clone()).await.unwrap();
+    for bytes in &bobs {
+        put_snapshot(&v, &mut client, bytes).await;
+    }
+    let kept: Vec<Vec<u8>> = server
+        .store
+        .snapshots(v.resource())
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|o| o.bytes)
+        .collect();
+    assert_eq!(kept.len(), 2, "one per publisher");
+    assert!(kept.contains(&owners) && kept.contains(&bobs[3]));
+
+    // A late, older Snapshot of BOB does not displace the latest.
+    put_snapshot(&v, &mut client, &bobs[1]).await;
+    let kept = server.store.snapshots(v.resource()).await.unwrap();
+    assert_eq!(kept.len(), 2);
+    assert!(kept.iter().any(|o| o.bytes == bobs[3]));
+
+    // The usage accounting follows the deletions: only the two kept
+    // Snapshots count.
+    let kept_bytes: usize = kept.iter().map(|o| o.bytes.len()).sum();
+    assert_eq!(
+        server.store.total_bytes().await.unwrap(),
+        before + kept_bytes as u64
+    );
+
+    // Cold connect: the latest Snapshot plus the tail is all of BOB's
+    // units, every one still stored.
+    let mut fresh = reader(&server, &bob).await;
+    fresh
+        .request(Body::SnapshotGet {
+            resource_id: v.resource(),
+            snapshot_id: Some(ReceivedSnapshot::parse(&bobs[3]).unwrap().id()),
+        })
+        .await;
+    let Body::Snapshot { snapshot, .. } = fresh.recv().await.body else {
+        panic!("expected SNAPSHOT")
+    };
+    let received = ReceivedSnapshot::parse(&snapshot)
+        .unwrap()
+        .verify(bob.descriptor())
+        .unwrap();
+    let frontier = received.header().frontier.clone();
+    assert!(
+        frontier.entries().iter().any(|a| a.contiguous == 400),
+        "the latest Snapshot is served"
+    );
+    // The state restored from the Snapshot payload.
+    let dek = Dek::from_bytes([9; 32]);
+    let mut state: BTreeSet<u64> = std::str::from_utf8(&received.open(&dek).unwrap())
+        .unwrap()
+        .lines()
+        .map(|line| line.parse().unwrap())
+        .collect();
+    assert_eq!(state.len(), 400, "the Snapshot restores BOB 1–400");
+    // Then the tail applied on top.
+    let mut replica = Replica::default();
+    let theirs = server_have(&v, &mut fresh, &replica.have).await;
+    for request in split_requests(&missing_after(&frontier, &replica.have, &theirs)) {
+        get(&v, &mut fresh, request, &mut replica).await;
+    }
+    let tail: Vec<&Vec<u8>> = replica
+        .units
+        .iter()
+        .filter(|((a, _), _)| *a == *bob_id.as_bytes())
+        .map(|(_, bytes)| bytes)
+        .collect();
+    assert_eq!(
+        tail.len(),
+        591 - 400,
+        "the tail after the Snapshot: BOB 401–520 and 530–600"
+    );
+    for bytes in tail {
+        state.insert(unit_state(&open_unit(bytes, &bob, &dek)));
+    }
+    // The full state: a replay of BOB's whole history from the server.
+    let mut all = Replica::default();
+    catch_up(&v, &mut fresh, &mut all).await;
+    let replayed: BTreeSet<u64> = all
+        .units
+        .iter()
+        .filter(|((a, _), _)| *a == *bob_id.as_bytes())
+        .map(|(_, bytes)| unit_state(&open_unit(bytes, &bob, &dek)))
+        .collect();
+    assert_eq!(replayed.len(), 591, "every unit is still on the server");
+    assert_eq!(state, replayed, "Snapshot plus tail equals the full replay");
+
+    server.stop().await;
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn anti_entropy_recovers_pushes_lost_while_disconnected() {
     // §69: push is an optimization; DATA_HAVE converges.
