@@ -347,6 +347,28 @@ async fn a_snapshot_first_client_fetches_only_what_follows_the_frontier() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// The state a Snapshot covering the first `contiguous` units holds: the
+/// sequence of each covered unit, one per line.
+fn state_text(contiguous: u64) -> String {
+    (1..=contiguous).map(|n| format!("{n}\n")).collect()
+}
+
+/// The sequence a test unit's plaintext (`unit <n> ...`) carries.
+fn unit_state(plaintext: &[u8]) -> u64 {
+    let text = std::str::from_utf8(plaintext).unwrap();
+    text.split(' ').nth(1).unwrap().parse().unwrap()
+}
+
+/// A unit's plaintext, after verifying it against its actor.
+fn open_unit(bytes: &[u8], actor: &PrincipalKeys, dek: &Dek) -> Vec<u8> {
+    ReceivedDataUnit::parse(bytes)
+        .unwrap()
+        .verify(actor.descriptor())
+        .unwrap()
+        .open(dek)
+        .unwrap()
+}
+
 /// A Snapshot of `publisher` at Snapshot Sequence `sequence`, covering the
 /// publisher's units up to `contiguous`.
 fn snapshot_at(v: &Vectors, publisher: &PrincipalKeys, sequence: u64, contiguous: u64) -> Vec<u8> {
@@ -365,7 +387,7 @@ fn snapshot_at(v: &Vectors, publisher: &PrincipalKeys, sequence: u64, contiguous
             }])
             .unwrap(),
         },
-        format!("state at {contiguous}").as_bytes(),
+        state_text(contiguous).as_bytes(),
         &Dek::from_bytes([9; 32]),
         publisher,
     )
@@ -443,39 +465,54 @@ async fn only_the_latest_snapshot_per_publisher_is_kept_and_a_cold_connect_rebui
     let Body::Snapshot { snapshot, .. } = fresh.recv().await.body else {
         panic!("expected SNAPSHOT")
     };
-    let frontier = ReceivedSnapshot::parse(&snapshot)
+    let received = ReceivedSnapshot::parse(&snapshot)
         .unwrap()
-        .header()
-        .frontier
-        .clone();
+        .verify(bob.descriptor())
+        .unwrap();
+    let frontier = received.header().frontier.clone();
     assert!(
         frontier.entries().iter().any(|a| a.contiguous == 400),
         "the latest Snapshot is served"
     );
+    // The state restored from the Snapshot payload.
+    let dek = Dek::from_bytes([9; 32]);
+    let mut state: BTreeSet<u64> = std::str::from_utf8(&received.open(&dek).unwrap())
+        .unwrap()
+        .lines()
+        .map(|line| line.parse().unwrap())
+        .collect();
+    assert_eq!(state.len(), 400, "the Snapshot restores BOB 1–400");
+    // Then the tail applied on top.
     let mut replica = Replica::default();
     let theirs = server_have(&v, &mut fresh, &replica.have).await;
     for request in split_requests(&missing_after(&frontier, &replica.have, &theirs)) {
         get(&v, &mut fresh, request, &mut replica).await;
     }
+    let tail: Vec<&Vec<u8>> = replica
+        .units
+        .iter()
+        .filter(|((a, _), _)| *a == *bob_id.as_bytes())
+        .map(|(_, bytes)| bytes)
+        .collect();
     assert_eq!(
-        replica
-            .units
-            .keys()
-            .filter(|(a, _)| *a == *bob_id.as_bytes())
-            .count(),
+        tail.len(),
         591 - 400,
         "the tail after the Snapshot: BOB 401–520 and 530–600"
     );
-    // Every unit is still on the server, whatever the Snapshots cover.
+    for bytes in tail {
+        state.insert(unit_state(&open_unit(bytes, &bob, &dek)));
+    }
+    // The full state: a replay of BOB's whole history from the server.
     let mut all = Replica::default();
     catch_up(&v, &mut fresh, &mut all).await;
-    assert_eq!(
-        all.units
-            .keys()
-            .filter(|(a, _)| *a == *bob_id.as_bytes())
-            .count(),
-        591
-    );
+    let replayed: BTreeSet<u64> = all
+        .units
+        .iter()
+        .filter(|((a, _), _)| *a == *bob_id.as_bytes())
+        .map(|(_, bytes)| unit_state(&open_unit(bytes, &bob, &dek)))
+        .collect();
+    assert_eq!(replayed.len(), 591, "every unit is still on the server");
+    assert_eq!(state, replayed, "Snapshot plus tail equals the full replay");
 
     server.stop().await;
     std::fs::remove_dir_all(&dir).unwrap();
