@@ -182,6 +182,15 @@ pub const MIGRATIONS: &[&str] = &[
     );
     CREATE INDEX hosting_by_owner ON hosting (owner);
     "#,
+    // 5: Snapshots are derived accelerators (SOP/A§3.5): the store keeps
+    // only the latest per (resource, publisher), so deleting one gives its
+    // bytes back to the Resource's usage. Only Snapshots are ever deleted;
+    // Data Units, Control Records and Key Packages stay.
+    r#"
+    CREATE TRIGGER resource_usage_on_snapshot_delete AFTER DELETE ON snapshots BEGIN
+        UPDATE resource_usage SET bytes = bytes - length(OLD.bytes) WHERE resource_id = OLD.resource_id;
+    END;
+    "#,
 ];
 
 /// The schema version a fully migrated database has.

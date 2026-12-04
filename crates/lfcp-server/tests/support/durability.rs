@@ -333,29 +333,42 @@ pub async fn verify_after_restart(
         }
     );
 
-    // Snapshots by exact ID.
-    for snapshot in SNAPSHOTS {
-        let wanted = Hash32::from_bytes(
+    // Snapshots by exact ID: SNAPSHOT-02 superseded SNAPSHOT-01 (same
+    // publisher, SOP/A§3.5), so only the latest survives, restart or not.
+    let id_of = |snapshot: &str| {
+        Hash32::from_bytes(
             v.hex(snapshot, "expected", "snapshot_id")
                 .try_into()
                 .unwrap(),
-        );
-        let reply = request(
-            &mut bob,
-            Body::SnapshotGet {
-                resource_id: v.resource(),
-                snapshot_id: Some(wanted),
-            },
         )
-        .await;
-        assert_eq!(
-            reply,
-            Body::Snapshot {
-                resource_id: v.resource(),
-                snapshot: v.cose(snapshot),
-            }
-        );
-    }
+    };
+    let reply = request(
+        &mut bob,
+        Body::SnapshotGet {
+            resource_id: v.resource(),
+            snapshot_id: Some(id_of("SNAPSHOT-02")),
+        },
+    )
+    .await;
+    assert_eq!(
+        reply,
+        Body::Snapshot {
+            resource_id: v.resource(),
+            snapshot: v.cose("SNAPSHOT-02"),
+        }
+    );
+    let reply = request(
+        &mut bob,
+        Body::SnapshotGet {
+            resource_id: v.resource(),
+            snapshot_id: Some(id_of("SNAPSHOT-01")),
+        },
+    )
+    .await;
+    assert!(
+        !matches!(reply, Body::Snapshot { .. }),
+        "the superseded Snapshot is gone: {reply:?}"
+    );
 
     // Dedup and equivocation indexes.
     let replay = request(

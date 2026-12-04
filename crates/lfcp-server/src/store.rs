@@ -762,7 +762,8 @@ impl Store {
         .await
     }
 
-    /// Store a Snapshot of a hosted Resource.
+    /// Store a Snapshot of a hosted Resource, dropping the Snapshots of the
+    /// same publisher it supersedes.
     pub async fn put_snapshot(&self, bytes: Vec<u8>) -> Result<Put, StoreError> {
         let snapshot = ReceivedSnapshot::parse(&bytes).map_err(StoreError::Malformed)?;
         let h = snapshot.header().clone();
@@ -782,6 +783,22 @@ impl Store {
                     seq,
                     h.control_head.as_bytes().as_slice(),
                     bytes
+                ],
+            )?;
+            // A Snapshot is a derived accelerator (SOP/A§3.5): keep only
+            // the latest of this (resource, publisher), by epoch, then
+            // Snapshot Sequence, then ID as a deterministic tie-break.
+            // Nothing but Snapshots is deleted.
+            tx.execute(
+                "DELETE FROM snapshots
+                 WHERE resource_id = ?1 AND publisher = ?2
+                   AND snapshot_id <> (
+                       SELECT snapshot_id FROM snapshots
+                       WHERE resource_id = ?1 AND publisher = ?2
+                       ORDER BY epoch DESC, seq DESC, snapshot_id DESC LIMIT 1)",
+                params![
+                    h.resource_id.as_bytes().as_slice(),
+                    h.publisher.as_bytes().as_slice()
                 ],
             )?;
             tx.commit()?;

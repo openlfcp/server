@@ -718,7 +718,37 @@ async fn snapshots_are_validated_and_served() {
     let reply = bob.recv().await;
     assert_eq!(reply.correlation_id, Some(put.message_id));
     assert_eq!(reply.body, ack(52, vec![id]));
-    for case in ["SNAPSHOT-01", "SNAPSHOT-02"] {
+    for case in ["SNAPSHOT-01"] {
+        bob.request(Body::SnapshotPut {
+            resource_id: v.resource(),
+            snapshot: v.cose(case),
+        })
+        .await;
+        assert_eq!(
+            bob.recv().await.body,
+            ack(52, vec![id_of(&v, case, "snapshot_id")]),
+            "{case}"
+        );
+    }
+
+    // SNAPSHOT_GET: the published request names SNAPSHOT-01.
+    let get = Message::decode(&v.message("SNAPSHOT_GET"), &Default::default()).unwrap();
+    bob.send_bytes(v.message("SNAPSHOT_GET")).await;
+    let reply = bob.recv().await;
+    assert_eq!(reply.correlation_id, Some(get.message_id));
+    let Body::Snapshot { snapshot, .. } = reply.body else {
+        panic!("expected SNAPSHOT")
+    };
+    let Body::SnapshotGet {
+        snapshot_id: Some(wanted),
+        ..
+    } = get.body
+    else {
+        panic!()
+    };
+    assert_eq!(ReceivedSnapshot::parse(&snapshot).unwrap().id(), wanted);
+
+    for case in ["SNAPSHOT-02"] {
         bob.request(Body::SnapshotPut {
             resource_id: v.resource(),
             snapshot: v.cose(case),
@@ -806,22 +836,19 @@ async fn snapshots_are_validated_and_served() {
         AUTHORIZATION_FAILED
     );
 
-    // SNAPSHOT_GET: the published request names SNAPSHOT-01.
-    let get = Message::decode(&v.message("SNAPSHOT_GET"), &Default::default()).unwrap();
-    bob.send_bytes(v.message("SNAPSHOT_GET")).await;
-    let reply = bob.recv().await;
-    assert_eq!(reply.correlation_id, Some(get.message_id));
-    let Body::Snapshot { snapshot, .. } = reply.body else {
-        panic!("expected SNAPSHOT")
-    };
-    let Body::SnapshotGet {
-        snapshot_id: Some(wanted),
-        ..
-    } = get.body
-    else {
-        panic!()
-    };
-    assert_eq!(ReceivedSnapshot::parse(&snapshot).unwrap().id(), wanted);
+    // SNAPSHOT-02 superseded SNAPSHOT-01 (same publisher, SOP/A§3.5): the
+    // published request's SNAPSHOT-01 is gone, the latest is served.
+    assert_eq!(
+        reply_code(
+            &mut bob,
+            Body::SnapshotGet {
+                resource_id: v.resource(),
+                snapshot_id: Some(id_of(&v, "SNAPSHOT-01", "snapshot_id")),
+            }
+        )
+        .await,
+        MISSING_DEPENDENCY
+    );
     // Without an ID: the preferred latest; an unknown ID: missing.
     bob.request(Body::SnapshotGet {
         resource_id: v.resource(),

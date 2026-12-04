@@ -395,8 +395,8 @@ async fn snapshots_round_trip() {
             "{id}: exact bytes"
         );
     }
-    // SNAPSHOT-02 (sequence 2) comes before SNAPSHOT-01 for the same
-    // publisher and epoch.
+    // SNAPSHOT-02 (sequence 2) supersedes SNAPSHOT-01 of the same publisher
+    // and epoch: only the latest is kept (SOP/A§3.5).
     let listed: Vec<Vec<u8>> = store
         .snapshots(v.resource())
         .await
@@ -404,7 +404,9 @@ async fn snapshots_round_trip() {
         .into_iter()
         .map(|s| s.bytes)
         .collect();
-    assert_eq!(listed, vec![v.cose("SNAPSHOT-02"), v.cose("SNAPSHOT-01")]);
+    assert_eq!(listed, vec![v.cose("SNAPSHOT-02")]);
+    let superseded = Hash32::from_slice(&v.hex("SNAPSHOT-01", "expected", "snapshot_id")).unwrap();
+    assert_eq!(store.snapshot(superseded).await.unwrap(), None);
     drop(store);
     std::fs::remove_dir_all(&dir).unwrap();
 }
@@ -816,6 +818,7 @@ async fn stored_bytes_are_accounted_and_backfilled() {
          DROP TRIGGER resource_usage_on_host; DROP TRIGGER resource_usage_on_control;
          DROP TRIGGER resource_usage_on_data; DROP TRIGGER resource_usage_on_key_package;
          DROP TRIGGER resource_usage_on_snapshot; DROP INDEX hosting_by_host;
+         DROP TRIGGER resource_usage_on_snapshot_delete;
          DROP TABLE resource_usage; DROP TABLE quota_overrides;
          UPDATE schema_version SET version = 2;",
     )
@@ -886,7 +889,8 @@ async fn hosting_rows_keep_their_host_and_gain_the_genesis_owner() {
     // The same row as a server before migration 4 left it.
     let conn = rusqlite::Connection::open(&path).unwrap();
     conn.execute_batch(
-        "DROP INDEX hosting_by_owner; ALTER TABLE hosting DROP COLUMN owner;
+        "DROP TRIGGER resource_usage_on_snapshot_delete;
+         DROP INDEX hosting_by_owner; ALTER TABLE hosting DROP COLUMN owner;
          UPDATE schema_version SET version = 3;",
     )
     .unwrap();
