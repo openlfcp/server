@@ -190,6 +190,15 @@ pub const MIGRATIONS: &[&str] = &[
     CREATE TRIGGER resource_usage_on_snapshot_delete AFTER DELETE ON snapshots BEGIN
         UPDATE resource_usage SET bytes = bytes - length(OLD.bytes) WHERE resource_id = OLD.resource_id;
     END;
+
+    -- An upgraded store keeps only the latest too: drop what earlier
+    -- servers accumulated, by epoch, then Snapshot Sequence, then ID, the
+    -- order put_snapshot prunes by. The trigger above returns the bytes.
+    DELETE FROM snapshots
+    WHERE snapshot_id <> (
+        SELECT s.snapshot_id FROM snapshots s
+        WHERE s.resource_id = snapshots.resource_id AND s.publisher = snapshots.publisher
+        ORDER BY s.epoch DESC, s.seq DESC, s.snapshot_id DESC LIMIT 1);
     "#,
 ];
 
@@ -246,4 +255,50 @@ pub fn migrate(conn: &mut Connection) -> rusqlite::Result<u32> {
         current = next;
     }
     Ok(current)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn upgrading_from_version_4_keeps_only_the_latest_snapshot_per_publisher() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = ON").unwrap();
+        for sql in &MIGRATIONS[..4] {
+            conn.execute_batch(sql).unwrap();
+        }
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS schema_version (version INTEGER NOT NULL) STRICT;
+             INSERT INTO schema_version (version) VALUES (4);",
+        )
+        .unwrap();
+        let id = |n: u8| vec![n; 32];
+        conn.execute(
+            "INSERT INTO resources VALUES (?1, ?2)",
+            rusqlite::params![id(1), id(2)],
+        )
+        .unwrap();
+        // Publisher 3: sequences 1–3; publisher 4: one Snapshot.
+        for (n, publisher, seq) in [(10u8, 3u8, 1i64), (11, 3, 2), (12, 3, 3), (13, 4, 1)] {
+            conn.execute(
+                "INSERT INTO snapshots VALUES (?1, ?2, 0, ?3, ?4, ?5, ?6)",
+                rusqlite::params![id(n), id(1), id(publisher), seq, id(2), vec![n; 7]],
+            )
+            .unwrap();
+        }
+        assert_eq!(migrate(&mut conn).unwrap(), latest_version());
+        let kept: Vec<(u8, i64)> = conn
+            .prepare("SELECT publisher, seq FROM snapshots ORDER BY publisher")
+            .unwrap()
+            .query_map([], |r| Ok((r.get::<_, Vec<u8>>(0)?[0], r.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(kept, [(3, 3), (4, 1)]);
+        let bytes: i64 = conn
+            .query_row("SELECT bytes FROM resource_usage", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(bytes, 14, "only the two kept Snapshots count");
+    }
 }
